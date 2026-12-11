@@ -458,6 +458,19 @@ class v8DetectionLoss:
             out[..., 1:5] = xywh2xyxy(out[..., 1:5].mul_(scale_tensor))
         return out
 
+    def ignore_mask(self, batch, batch_size, anchor_points, stride_tensor, imgsz, fg_mask):
+        """Grid points inside ignore regions and not assigned to a label: (b, h*w) bool, or None."""
+        boxes = batch.get("ignore_bboxes")
+        if boxes is None or not len(boxes):
+            return None
+        boxes = xywh2xyxy(boxes.to(self.device, torch.float32) * imgsz[[1, 0, 1, 0]].float())  # (n, 4) pixels
+        idx = batch["ignore_batch_idx"].to(self.device).long().view(-1)
+        pts = anchor_points * stride_tensor  # (h*w, 2) x, y in pixels
+        inside = ((pts[None, :, 0] > boxes[:, None, 0]) & (pts[None, :, 0] < boxes[:, None, 2]) &
+                  (pts[None, :, 1] > boxes[:, None, 1]) & (pts[None, :, 1] < boxes[:, None, 3]))  # (n, h*w)
+        mask = torch.zeros(batch_size, pts.shape[0], device=self.device).index_add_(0, idx, inside.float()) > 0
+        return mask & ~fg_mask.bool()
+
     def bbox_decode(self, anchor_points, pred_dist):
         """Decode predicted object bounding box coordinates from anchor points and distribution."""
         if self.use_dfl:
@@ -514,10 +527,16 @@ class v8DetectionLoss:
                 anchor_points * stride_tensor, gt_labels, gt_bboxes, mask_gt)
 
         target_scores_sum = max(target_scores.sum(), 1)
+        ignore = self.ignore_mask(batch, batch_size, anchor_points, stride_tensor, imgsz, fg_mask)
+        if ignore is not None and not isinstance(self.bce, (nn.BCEWithLogitsLoss, FocalLoss_YOLO)):
+            raise NotImplementedError("ignore regions are supported with the BCE and focal classification losses only")
 
         # cls loss
         if isinstance(self.bce, (nn.BCEWithLogitsLoss, FocalLoss_YOLO)):
-            loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum  # BCE
+            lcls = self.bce(pred_scores, target_scores.to(dtype))
+            if ignore is not None:  # skip background inside ignore regions
+                lcls = lcls.masked_fill(ignore.unsqueeze(-1), 0.0)
+            loss[1] = lcls.sum() / target_scores_sum  # BCE
         elif isinstance(self.bce, VarifocalLoss_YOLO):
             if fg_mask.sum():
                 pos_ious = bbox_iou(pred_bboxes, target_bboxes / stride_tensor, xywh=False).clamp(min=1e-6).detach()
@@ -619,12 +638,20 @@ class v8DetectionLoss:
 
         target_scores_sum = max(target_scores.sum(), 1)
         target_scores_sum_aux = max(target_scores_aux.sum(), 1)
+        ignore = self.ignore_mask(batch, batch_size, anchor_points, stride_tensor, imgsz, fg_mask)
+        ignore_aux = self.ignore_mask(batch, batch_size, anchor_points, stride_tensor, imgsz, fg_mask_aux)
+        if ignore is not None and not isinstance(self.bce, nn.BCEWithLogitsLoss):
+            raise NotImplementedError("ignore regions are supported with the BCE classification loss only")
 
         # cls loss
         if isinstance(self.bce, nn.BCEWithLogitsLoss):
-            loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum  # BCE
-            loss[1] += self.bce(pred_scores_aux,
-                                target_scores_aux.to(dtype)).sum() / target_scores_sum_aux * self.aux_loss_ratio  # BCE
+            lcls = self.bce(pred_scores, target_scores.to(dtype))
+            lcls_aux = self.bce(pred_scores_aux, target_scores_aux.to(dtype))
+            if ignore is not None:  # skip background inside ignore regions
+                lcls = lcls.masked_fill(ignore.unsqueeze(-1), 0.0)
+                lcls_aux = lcls_aux.masked_fill(ignore_aux.unsqueeze(-1), 0.0)
+            loss[1] = lcls.sum() / target_scores_sum  # BCE
+            loss[1] += lcls_aux.sum() / target_scores_sum_aux * self.aux_loss_ratio  # BCE
 
         # bbox loss
         if fg_mask.sum():

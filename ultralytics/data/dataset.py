@@ -1,6 +1,7 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import json
+import os
 from collections import defaultdict
 from itertools import repeat
 from multiprocessing.pool import ThreadPool
@@ -40,6 +41,7 @@ from .utils import (
 from ultralytics.utils.patches import imread
 # Ultralytics dataset *.cache version, >= 1.0.0 for YOLOv8
 DATASET_CACHE_VERSION = "1.0.3"
+IGNORE_CLS = -1  # ignore regions
 
 
 class YOLODataset(BaseDataset):
@@ -169,7 +171,25 @@ class YOLODataset(BaseDataset):
                 lb["segments"] = []
         if len_cls == 0:
             LOGGER.warning(f"WARNING ⚠️ No labels found in {cache_path}, training may not work correctly. {HELP_URL}")
+        if self.augment and not (self.use_segments or self.use_keypoints or self.use_obb):
+            self.add_ignore_boxes(labels)
         return labels
+
+    def add_ignore_boxes(self, labels):
+        """Append ignore regions from <root>/ignore/<split>/<name>.txt to the labels as class IGNORE_CLS."""
+        sa, sb = f"{os.sep}images{os.sep}", f"{os.sep}ignore{os.sep}"
+        nf = nb = 0
+        for lb in labels:
+            p = sb.join(lb["im_file"].rsplit(sa, 1)).rsplit(".", 1)[0] + ".txt"
+            if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                continue
+            a = np.loadtxt(p, ndmin=2, dtype=np.float32)[:, :5]
+            lb["cls"] = np.concatenate([lb["cls"], np.full((len(a), 1), IGNORE_CLS, dtype=np.float32)], 0)
+            lb["bboxes"] = np.concatenate([lb["bboxes"], a[:, 1:5]], 0)
+            nf += 1
+            nb += len(a)
+        if nf:
+            LOGGER.info(f"{self.prefix}ignore regions: {nb} boxes in {nf} images")
 
     def build_transforms(self, hyp=None):
         """Builds and appends transforms to the list."""
@@ -245,6 +265,13 @@ class YOLODataset(BaseDataset):
         for i in range(len(new_batch["batch_idx"])):
             new_batch["batch_idx"][i] += i  # add target image index for build_targets()
         new_batch["batch_idx"] = torch.cat(new_batch["batch_idx"], 0)
+        if "cls" in new_batch and "masks" not in new_batch and "keypoints" not in new_batch:
+            ign = new_batch["cls"].view(-1) == IGNORE_CLS
+            if ign.any():
+                new_batch["ignore_bboxes"] = new_batch["bboxes"][ign]
+                new_batch["ignore_batch_idx"] = new_batch["batch_idx"][ign]
+                for k in ("cls", "bboxes", "batch_idx"):
+                    new_batch[k] = new_batch[k][~ign]
         return new_batch
 
 

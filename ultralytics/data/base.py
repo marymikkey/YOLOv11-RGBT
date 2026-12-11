@@ -164,7 +164,7 @@ class BaseDataset(Dataset):
                 bboxes = self.labels[i]["bboxes"]
                 segments = self.labels[i]["segments"]
                 keypoints = self.labels[i]["keypoints"]
-                j = (cls == include_class_array).any(1)
+                j = (cls == include_class_array).any(1) | (cls[:, 0] < 0)  # keep ignore regions (class -1)
                 self.labels[i]["cls"] = cls[j]
                 self.labels[i]["bboxes"] = bboxes[j]
                 if segments:
@@ -172,7 +172,8 @@ class BaseDataset(Dataset):
                 if keypoints is not None:
                     self.labels[i]["keypoints"] = keypoints[j]
             if self.single_cls:
-                self.labels[i]["cls"][:, 0] = 0
+                cls = self.labels[i]["cls"]
+                cls[cls[:, 0] >= 0, 0] = 0  # ignore regions (class -1) stay ignore
 
     def load_and_preprocess_image(self, file_path, use_simotm=None, pairs_rgb=None, pairs_ir=None):
         if use_simotm is None:
